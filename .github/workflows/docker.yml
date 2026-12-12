@@ -55,6 +55,7 @@ jobs:
 
       - name: Test the built image
         run: |
+          test "$(docker run --rm --entrypoint id karton-die-classifier:test -u)" -eq 10001
           docker run --rm karton-die-classifier:test --version
           docker run --rm --entrypoint python --workdir / \
             --volume "$PWD/tests:/tests:ro" karton-die-classifier:test \

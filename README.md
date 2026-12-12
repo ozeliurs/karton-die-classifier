@@ -10,6 +10,11 @@ The worker consumes `type: sample` tasks with either `stage: recognized` or `kin
 When it finds tags, it sends a `type: sample`, `stage: analyzed` task with the original
 `sample` resource and a `tags` list in the payload.
 
+Both inputs remain active, so samples are still scanned if no recognizer runs
+or recognizes them. Workers use the existing Karton Redis connection to
+deduplicate successful scans of the same bytes within one analysis for 24
+hours. A failed scan with no usable result can be tried again by a later task.
+
 Tags follow the `die:<category>_<value>` convention. Examples include:
 
 | Category | Example |
@@ -25,10 +30,32 @@ Archive, installer, library, overlay and SFX signatures retain their existing
 tag prefixes. Signature tags include version and details when DiE provides them.
 Multiple signatures in the same category are retained, and duplicate tags are removed.
 
+## Scan limits
+
+The worker accepts the following settings in `karton.ini`. Both must be positive
+integers; the values below are the defaults.
+
+```ini
+[die]
+scan_timeout = 60
+max_file_size_mib = 50
+```
+
+`scan_timeout` is in seconds and applies separately to the signature and file
+metadata subprocesses. If the signature scan fails, the worker logs a warning
+and sends no result. If only file metadata fails, any signature tags are still
+sent. `max_file_size_mib` is in MiB (1,048,576 bytes each). Samples above the
+limit are skipped even when their reported size is missing or inaccurate.
+
+You can also set `KARTON_DIE_SCAN_TIMEOUT` and `KARTON_DIE_MAX_FILE_SIZE_MIB`
+in the worker's environment.
+
 ## Run with Docker
 
 The `linux/amd64` image includes DiE and its signature database. Use your Karton
 configuration with `[redis]` and `[s3]` settings reachable from the container.
+The worker runs as UID and GID `10001`; the mounted configuration must be
+readable by that user or group.
 
 ```bash
 docker run --rm --platform linux/amd64 \

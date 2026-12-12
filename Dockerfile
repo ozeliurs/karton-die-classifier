@@ -16,6 +16,10 @@ ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /app
 COPY pyproject.toml requirements.txt constraints.txt README.md ./
 COPY karton ./karton
-RUN python -m pip install --no-cache-dir --constraint constraints.txt .
+RUN python -m pip install --no-cache-dir --constraint constraints.txt . \
+    && groupadd --gid 10001 karton \
+    && useradd --uid 10001 --gid karton --create-home --no-log-init karton
 
+ENV HOME=/home/karton
+USER 10001:10001
 ENTRYPOINT ["karton-die-classifier"]

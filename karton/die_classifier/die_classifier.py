@@ -1,12 +1,20 @@
+import hashlib
 import json
 import re
 import subprocess
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from karton.core import Karton, Task
+from karton.core import Config, Karton, Task
+from karton.core.backend import KartonBackend
+from karton.core.resource import ResourceBase
 
 from .__version__ import __version__
 
 
+MIB = 1024 * 1024
+SCAN_CACHE_TTL = 24 * 60 * 60
 SIGNATURE_TYPES = {
     "archive",
     "compiler",
@@ -37,6 +45,19 @@ class DieClassifier(Karton):
         {"type": "sample", "kind": "raw"},
     ]
 
+    def __init__(
+        self,
+        config: Config | None = None,
+        identity: str | None = None,
+        backend: KartonBackend | None = None,
+    ) -> None:
+        super().__init__(config=config, identity=identity, backend=backend)
+        self.scan_timeout = self.config.getint("die", "scan_timeout", fallback=60)
+        max_size_mib = self.config.getint("die", "max_file_size_mib", fallback=50)
+        if self.scan_timeout <= 0 or max_size_mib <= 0:
+            raise ValueError("[die] scan_timeout and max_file_size_mib must be positive")
+        self.max_file_size = max_size_mib * MIB
+
     def _format_sign(self, entry: dict) -> str:
         name = _tag_value(entry.get("name"))
         if not name or name == "unknown":
@@ -56,7 +77,17 @@ class DieClassifier(Karton):
         return "_".join(filter(None, (name, _tag_value(version), _tag_value(details))))
 
     def _read_json(self, sample_path: str, flag: str) -> dict | None:
-        output = subprocess.check_output(["diec", "-j", flag, "--", sample_path])
+        try:
+            output = subprocess.check_output(
+                ["diec", "-j", flag, "--", sample_path], timeout=self.scan_timeout
+            )
+        except subprocess.TimeoutExpired:
+            self.log.warning("DiE (%s) timed out after %d seconds", flag, self.scan_timeout)
+            return None
+        except (OSError, subprocess.CalledProcessError) as error:
+            self.log.warning("DiE (%s) failed: %s", flag, error)
+            return None
+
         try:
             result = json.loads(output)
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -67,12 +98,12 @@ class DieClassifier(Karton):
             return None
         return result
 
-    def process_sample(self, sample_path: str) -> list[str]:
-        """Return deduplicated MWDB tags for a local sample."""
+    def process_sample(self, sample_path: str) -> list[str] | None:
+        """Return MWDB tags for a scan, or None if it failed without usable results."""
         # Verbose signature output includes language detections.
         scan = self._read_json(sample_path, "-b")
         if scan is None:
-            return []
+            return None
 
         tags = []
         detects = scan.get("detects")
@@ -98,12 +129,7 @@ class DieClassifier(Karton):
                             tags.append(f"die:{kind}_{signature}")
 
         # DiE emits file metadata separately; -i replaces the signature output.
-        try:
-            metadata = self._read_json(sample_path, "-i")
-        except subprocess.CalledProcessError as error:
-            self.log.warning("Could not read DiE file metadata: %s", error)
-            metadata = None
-
+        metadata = self._read_json(sample_path, "-i")
         data = (metadata or {}).get("data")
         info = data.get("Info") if isinstance(data, dict) else None
         if isinstance(info, dict):
@@ -112,24 +138,71 @@ class DieClassifier(Karton):
                 if value and value != "unknown":
                     tags.append(f"die:{kind}_{value}")
 
-        return list(dict.fromkeys(tags))
+        if tags or metadata is not None:
+            return list(dict.fromkeys(tags))
+        return None
+
+    def _download_sample(self, sample: ResourceBase, path: Path) -> str | None:
+        """Store the sample and return its digest, or None if it exceeds the limit."""
+        digest = hashlib.sha256()
+        remaining = self.max_file_size
+        with (
+            closing(self.backend.get_object(sample.bucket, sample.uid)) as source,
+            path.open("wb") as target,
+        ):
+            while chunk := source.read(min(MIB, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    return None
+                digest.update(chunk)
+                target.write(chunk)
+        return digest.hexdigest()
 
     def process(self, task: Task) -> None:
         if task.headers.get("type") != "sample":
             return
 
         sample = task.get_resource("sample")
-        self.log.info("Processing sample %s", sample.sha256)
-        with sample.download_temporary_file() as sample_file:
-            tags = self.process_sample(sample_file.name)
-
-        if not tags:
-            self.log.info("Could not match signatures")
+        sha256 = sample.sha256
+        size = sample.size
+        if isinstance(size, int) and size > self.max_file_size:
+            self.log.info("Skipping sample %s: reported size exceeds the scan limit", sha256)
             return
 
-        self.send_task(
-            Task(
-                headers={"type": "sample", "stage": "analyzed"},
-                payload={"sample": sample, "tags": tags},
-            )
-        )
+        redis = self.backend.redis
+        key_prefix = f"{self.identity}:scan:{task.root_uid}:"
+        resource_id = f"{sample.bucket}/{sample.uid}"
+        if isinstance(sha256, str) and redis.get(key_prefix + sha256) == resource_id:
+            self.log.info("Skipping duplicate sample %s in this analysis", sha256)
+            return
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample"
+            digest = self._download_sample(sample, path)
+            if digest is None:
+                self.log.info("Skipping sample %s: file exceeds the scan limit", sha256)
+                return
+
+            key = key_prefix + digest
+            # Lock only after downloading so the lease covers the two scans and publish.
+            with redis.lock(
+                f"{key}:lock", timeout=2 * self.scan_timeout + 60, raise_on_release_error=False
+            ):
+                if redis.exists(key):
+                    self.log.info("Skipping duplicate sample %s in this analysis", digest)
+                    return
+
+                self.log.info("Processing sample %s", digest)
+                tags = self.process_sample(str(path))
+                if tags is None:
+                    return
+                if not tags:
+                    self.log.info("Could not match signatures")
+                elif not self.send_task(
+                    Task(
+                        headers={"type": "sample", "stage": "analyzed"},
+                        payload={"sample": sample, "tags": tags},
+                    )
+                ):
+                    return
+                redis.set(key, resource_id, ex=SCAN_CACHE_TTL)
