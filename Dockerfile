@@ -1,41 +1,21 @@
-# Use Python 3.11 slim image as base
-FROM python:3.11-slim
+FROM buildpack-deps:noble-curl@sha256:9d38392ec93554af0b1f49f41242ae448c70c847bf18503e3f425041bedb12f4
 
-# Set working directory
+RUN curl --fail --silent --show-error --location \
+        https://github.com/horsicq/DIE-engine/releases/download/4.0.0/die_4.0.0_noble_amd64.deb \
+        --output /tmp/die.deb \
+    && echo '4cd107f2269c5ddcd3327272a279c5c9d7e726ff194a2d4c5fe46f9f90427480  /tmp/die.deb' | sha256sum --check \
+    && sed -i -E 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/20261210T000000Z/#g' \
+        /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends python3-venv /tmp/die.deb \
+    && rm -rf /var/lib/apt/lists/* /tmp/die.deb
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
 WORKDIR /app
-
-# Install dependencies needed for DIE and the application
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget \
-    curl \
-    ca-certificates \
-    libqt5core5a \
-    libqt5svg5 \
-    libqt5gui5 \
-    libqt5widgets5 \
-    libqt5opengl5 \
-    libqt5dbus5 \
-    libqt5scripttools5 \
-    libqt5script5 \
-    libqt5network5 \
-    libqt5sql5 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install DIE (Detect-It-Easy) from GitHub releases
-# Using version 3.10 for Debian 12 (compatible with Python 3.11-slim based on Debian Trixie)
-ARG DIE_VERSION=3.10
-ARG DIE_DEBIAN_VERSION=12
-RUN wget -q --show-progress https://github.com/horsicq/DIE-engine/releases/download/${DIE_VERSION}/die_${DIE_VERSION}_Debian_${DIE_DEBIAN_VERSION}_amd64.deb && \
-    dpkg -i die_${DIE_VERSION}_Debian_${DIE_DEBIAN_VERSION}_amd64.deb && \
-    rm -f die_${DIE_VERSION}_Debian_${DIE_DEBIAN_VERSION}_amd64.deb
-
-# Copy requirements and setup files
-COPY requirements.txt setup.py README.md ./
+COPY pyproject.toml requirements.txt constraints.txt README.md ./
 COPY karton ./karton
+RUN python -m pip install --no-cache-dir --constraint constraints.txt .
 
-# Install Python dependencies and the package
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir .
-
-# Set the entrypoint to the karton-die-classifier command
 ENTRYPOINT ["karton-die-classifier"]

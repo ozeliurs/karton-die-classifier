@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "karton-die-classifier"
+description = "Detect It Easy classifier for the Karton framework"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]
+
+[project.urls]
+Repository = "https://github.com/ozeliurs/karton-die-classifier"
+
+[project.scripts]
+karton-die-classifier = "karton.die_classifier:DieClassifier.main"
+
+[tool.setuptools]
+packages = ["karton.die_classifier"]
+
+[tool.setuptools.dynamic]
+version = {attr = "karton.die_classifier.__version__.__version__"}
+dependencies = {file = ["requirements.txt"]}

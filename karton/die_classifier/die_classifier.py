@@ -1,20 +1,34 @@
-# -*- coding: utf-8 -*-
-
-from karton.core import Config, Karton, Task
-import subprocess
-import logging
 import json
 import re
+import subprocess
+
+from karton.core import Karton, Task
 
 from .__version__ import __version__
 
-log = logging.getLogger(__name__)
+
+SIGNATURE_TYPES = {
+    "archive",
+    "compiler",
+    "format",
+    "installer",
+    "language",
+    "library",
+    "overlay",
+    "packer",
+    "protector",
+    "sfx",
+}
+
+
+def _tag_value(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\s_\[\](),/#><*\-]+", "_", value.lower()).strip("_")
 
 
 class DieClassifier(Karton):
-    """
-    Scan a given sample with Detect-It-Easy tool
-    """
+    """Scan samples with Detect It Easy."""
 
     identity = "karton.die-classifier"
     version = __version__
@@ -23,135 +37,99 @@ class DieClassifier(Karton):
         {"type": "sample", "kind": "raw"},
     ]
 
-    def __init__(
-        self,
-        config: Config = None,
-        identity: str = None,
-    ) -> None:
-        super().__init__(config=config, identity=identity)
-
     def _format_sign(self, entry: dict) -> str:
-        """Formats DIE JSON result to a suitable tag format
+        name = _tag_value(entry.get("name"))
+        if not name or name == "unknown":
+            return ""
 
-        Args:
-            entry (dict): detection signatures as returned by DIE
+        version = entry.get("version")
+        if isinstance(version, str):
+            version = re.split(r"\bbuild\b", version, maxsplit=1, flags=re.I)[0]
 
-        Returns:
-            str: rielaborated signature in tag format
-        """
+        details = entry.get("info") or entry.get("options")
+        if "zip" in name:
+            if isinstance(details, str) and "encrypted" in details.lower():
+                details = "encrypted"
+            else:
+                details = ""
 
-        def replace(rep: dict, text: str):
-            for r in list(rep):
-                text = re.sub(r, rep[r], text)
+        return "_".join(filter(None, (name, _tag_value(version), _tag_value(details))))
 
-            if "build" in text:
-                text = "_".join(text.split("build")[:-1])
-
-            return text.lower()
-
-        fields_to_extract = {
-            "name": None,
-            "version": None,
-            "options": None,
-        }
-
-        patterns_sting = {
-            "[_\]\[(),\/#><\-*\s]": "_",
-            r"(_)\1+": "_",
-            r"^_|_$": "",
-        }
-
-        formatted_string = ""
-        for field in list(fields_to_extract):
-            if (
-                "zip" in entry["name"].lower()
-                and field == "options"
-                and "encrypted" not in entry["options"].lower()
-            ):
-                continue
-
-            elif (
-                "zip" in entry["name"].lower()
-                and "encrypt" in entry["options"].lower()
-            ):
-                entry["options"] = "encrypted"
-
-            if len(entry[field]) != 0:
-                formatted_string += (
-                    replace(patterns_sting, entry[field]) + "_"
-                )
-
-        return formatted_string.rstrip("_")
-
-    def process_sample(self, sample_path: str) -> list:
-        """Analyze a given sample
-
-        Args:
-            sample_path (str): path to file
-
-        Returns:
-            list: a list of tags consumable by MWDB
-                  e.g. 
-                        [ 
-                            "die:library_.net_v4.0.30319",
-                            "die:archive_rar_5",
-                            "die:overlay_rar_archive"
-                        ]
-        """
-        diec_res = subprocess.check_output(
-            [
-                "diec",
-                "-j",
-                sample_path,
-            ],
-            stderr=subprocess.STDOUT,
-            universal_newlines=True,
-        )
+    def _read_json(self, sample_path: str, flag: str) -> dict | None:
+        output = subprocess.check_output(["diec", "-j", flag, "--", sample_path])
         try:
-            diec_res_json = json.loads(diec_res)
-        except Exception as err:
-            self.log.error(err)
+            result = json.loads(output)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            self.log.warning("Invalid DiE JSON (%s): %s", flag, error)
             return None
-        else:
+        if not isinstance(result, dict):
+            self.log.warning("Expected a JSON object from DiE (%s)", flag)
+            return None
+        return result
 
-            diec_mapping: dict = {
-                "compiler": None,
-                "archive": None,
-                "protector": None,
-                "installer": None,
-                "overlay": None,
-                "sfx": None,
-                "library": None,
-                "packer": None,
-            }
+    def process_sample(self, sample_path: str) -> list[str]:
+        """Return deduplicated MWDB tags for a local sample."""
+        # Verbose signature output includes language detections.
+        scan = self._read_json(sample_path, "-b")
+        if scan is None:
+            return []
 
-            for entry in diec_res_json["detects"]:
-                for field, result in diec_mapping.items():
-                    if entry.get("type") == field:
-                        diec_mapping[field] = self._format_sign(entry)
+        tags = []
+        detects = scan.get("detects")
+        if isinstance(detects, list):
+            for group in detects:
+                if not isinstance(group, dict):
+                    continue
+                file_format = _tag_value(group.get("filetype"))
+                if file_format and file_format != "unknown":
+                    tags.append(f"die:format_{file_format}")
 
-            signature_matches = list()
-            for field, result in diec_mapping.items():
-                if result:
-                    signature_matches.append(f"die:{field}_{result}")
+                # Older DiE versions put signatures directly in "detects".
+                values = group.get("values", [group])
+                if not isinstance(values, list):
+                    continue
+                for entry in values:
+                    if not isinstance(entry, dict):
+                        continue
+                    kind = _tag_value(entry.get("type"))
+                    if kind in SIGNATURE_TYPES:
+                        signature = self._format_sign(entry)
+                        if signature:
+                            tags.append(f"die:{kind}_{signature}")
 
-            return signature_matches
+        # DiE emits file metadata separately; -i replaces the signature output.
+        try:
+            metadata = self._read_json(sample_path, "-i")
+        except subprocess.CalledProcessError as error:
+            self.log.warning("Could not read DiE file metadata: %s", error)
+            metadata = None
+
+        data = (metadata or {}).get("data")
+        info = data.get("Info") if isinstance(data, dict) else None
+        if isinstance(info, dict):
+            for field, kind in (("File type", "format"), ("Architecture", "architecture")):
+                value = _tag_value(info.get(field))
+                if value and value != "unknown":
+                    tags.append(f"die:{kind}_{value}")
+
+        return list(dict.fromkeys(tags))
 
     def process(self, task: Task) -> None:
+        if task.headers.get("type") != "sample":
+            return
+
         sample = task.get_resource("sample")
-        if task.headers["type"] == "sample":
-            self.log.info(f"Processing sample {sample.metadata['sha256']}")
-            with sample.download_temporary_file() as f:
-                sample_path = f.name
-                die_signatures: list = self.process_sample(sample_path)
+        self.log.info("Processing sample %s", sample.sha256)
+        with sample.download_temporary_file() as sample_file:
+            tags = self.process_sample(sample_file.name)
 
-        if not die_signatures:
+        if not tags:
             self.log.info("Could not match signatures")
-            return None
+            return
 
-        tag_task = Task(
-            headers={"type": "sample", "stage": "analyzed"},
-            payload={"sample": sample, "tags": die_signatures},
+        self.send_task(
+            Task(
+                headers={"type": "sample", "stage": "analyzed"},
+                payload={"sample": sample, "tags": tags},
+            )
         )
-
-        self.send_task(tag_task)

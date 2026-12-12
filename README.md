@@ -1,70 +1,62 @@
-# Detect-It-Easy classifier for the Karton framework
+# Detect It Easy classifier for Karton
 
-A file type classifier based on Detect-It-East [DIE](https://github.com/horsicq/Detect-It-Easy). 
+`karton.die-classifier` scans samples with [Detect It Easy (DiE)](https://github.com/horsicq/Detect-It-Easy)
+and returns tags for [MWDB](https://github.com/CERT-Polska/mwdb-core).
+It uses Karton Core 5.9.1 and is tested with DiE 4.0.0.
 
-Module's only goal is to attach _DIE signatures_, as tags, to samples submitted to [mwdb-core](https://github.com/CERT-Polska/mwdb-core)
+## Karton tasks
 
-## Consumes
+The worker consumes `type: sample` tasks with either `stage: recognized` or `kind: raw`.
+When it finds tags, it sends a `type: sample`, `stage: analyzed` task with the original
+`sample` resource and a `tags` list in the payload.
 
-```json
-{
-    "type": "sample",
-    "kind": "raw"
-}, {
-    "type": "sample",
-    "stage": "recognized"
-}
-```
+Tags follow the `die:<category>_<value>` convention. Examples include:
 
-## Produces
+| Category | Example |
+| --- | --- |
+| File format | `die:format_elf64` |
+| Architecture | `die:architecture_amd64` |
+| Compiler | `die:compiler_gcc_13.3.0` |
+| Language | `die:language_c` |
+| Packer | `die:packer_upx` |
+| Protector | `die:protector_themida` |
 
-```json
-{
-    "type": "sample",
-    "stage": "analyzed"
-}
-```
+Archive, installer, library, overlay and SFX signatures retain their existing
+tag prefixes. Signature tags include version and details when DiE provides them.
+Multiple signatures in the same category are retained, and duplicate tags are removed.
 
-## Event tags examples
+## Run with Docker
 
-<p align="center">
-    <img src="docs/die_sig_tag_1.png">
-    <img src="docs/die_sig_tag_2.png">
-    <img src="docs/die_sig_tag_2.png">
-</p>
-
-## Setup and configuration
-
-### Using Docker (Recommended)
-
-The easiest way to use this module is with Docker. Docker images are automatically built and published to GitHub Container Registry (GHCR) on every release.
+The `linux/amd64` image includes DiE and its signature database. Use your Karton
+configuration with `[redis]` and `[s3]` settings reachable from the container.
 
 ```bash
-# Pull the latest image
-$ docker pull ghcr.io/ozeliurs/karton-die-classifier:latest
-
-# Run with your Karton configuration
-$ docker run -v /path/to/karton.ini:/etc/karton/karton.ini ghcr.io/ozeliurs/karton-die-classifier:latest --config-file /etc/karton/karton.ini
+docker run --rm --platform linux/amd64 \
+  -v /path/to/karton.ini:/etc/karton/karton.ini:ro \
+  ghcr.io/ozeliurs/karton-die-classifier:latest \
+  --config-file /etc/karton/karton.ini
 ```
 
-### Manual Installation
+GitHub Actions builds and tests the image on pull requests. Successful builds
+from `main`, `master`, and version tags are published to GHCR.
+To build locally, run `docker build --platform linux/amd64 -t karton-die-classifier .`.
 
-#### Dependencies
+## Install and test locally
+
+Use Python 3.10 or newer and install `diec` from the
+[DiE 4.0.0 release](https://github.com/horsicq/DIE-engine/releases/tag/4.0.0).
+For example, on Ubuntu 24.04 x86-64, download `die_4.0.0_noble_amd64.deb`
+and run `sudo apt install python3-venv ./die_4.0.0_noble_amd64.deb`.
 
 ```bash
-$ curl -s https://api.github.com/repos/horsicq/DIE-engine/releases/latest | grep browser_download_url | awk -F"\":" '{print $2}' | tr -d "\"" | grep deb | wget -q --show-progress -i -
-# e.g. die_3.02-20210605_amd64.deb
-$ sudo dpkg -i die_3.02-20210605_amd64.deb
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+diec --version
+karton-die-classifier --config-file /path/to/karton.ini
 ```
 
-#### Modules install
-
-```bash
-$ git clone https://github.com/raw-data/karton-die-classifier/
-$ cd karton-die-classifier/
-$ python3 -m venv .venv
-$ source .venv/bin/active
-$ pip install .
-
-$ karton-die-classifier
-```
+To run the tests, use `python -m unittest discover -s tests -v`. The tests use a
+harmless ELF executable built from `tests/fixtures/hello.c` with `gcc -Os`,
+a ZIP containing a text file, and mock responses for additional DiE signatures.
+They do not require Redis or S3.
